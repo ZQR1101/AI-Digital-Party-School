@@ -287,6 +287,146 @@ test('HTTP 全链路：上传 → 解析 → 发布 → 党员提问命中文档
   }
 });
 
+const REPARSE_QUERY = '组织生活会每年至少召开一次';
+
+async function createPublishedDoc(name, title) {
+  const pdf = Buffer.concat([
+    readPdf('text-only.pdf'),
+    Buffer.from(`\n% ${name}-${Date.now()}-${Math.random()}`),
+  ]);
+  const doc = await service.upload({
+    buffer: pdf,
+    originalName: `${name}.pdf`,
+    mime: 'application/pdf',
+    title,
+    uploadedBy: 1,
+  });
+  await service.parseDocument(doc.id);
+  await service.publish(doc.id);
+  return doc.id;
+}
+
+async function hitsDocument(query, documentId) {
+  const hits = await RagService.hybridSearch(query, { topK: 20 });
+  return hits.some((h) => h.chunk.documentId === documentId);
+}
+
+test('已发布文档重新解析成功后进入 draft，旧索引撤下，人工重发才恢复', async () => {
+  const id = await createPublishedDoc('reparse-ok', '重解析成功验证');
+  assert.ok(await hitsDocument(REPARSE_QUERY, id), '发布后应可检索');
+
+  const reparsed = await service.parseDocument(id);
+  assert.equal(reparsed.status, 'draft', '重新解析成功后必须回到草稿，不能自动恢复发布');
+  assert.equal(store.get(id).status, 'draft');
+  assert.ok(!(await hitsDocument(REPARSE_QUERY, id)), '重新解析后旧版本不得继续命中');
+
+  await service.publish(id);
+  assert.ok(await hitsDocument(REPARSE_QUERY, id), '人工重新发布后才重新命中');
+  await service.remove(id);
+});
+
+test('已发布文档重新解析失败时旧索引同样撤下', async () => {
+  const original = ocrService.recognize;
+  try {
+    // 仅用于构造失败路径；真实扫描识别验收由前述纯扫描版/混合版测试覆盖。
+    ocrService.recognize = async () => ({
+      text: '预备党员预备期为一年，这是用于构造已发布文档的识别文本',
+      confidence: 0.95,
+    });
+    const pdf = Buffer.concat([readPdf('scanned-only.pdf'), Buffer.from('\n% reparse-fail')]);
+    const doc = await service.upload({
+      buffer: pdf,
+      originalName: 'reparse-fail.pdf',
+      mime: 'application/pdf',
+      title: '重解析失败验证',
+      uploadedBy: 1,
+    });
+    const parsed = await service.parseDocument(doc.id);
+    assert.equal(parsed.status, 'draft', '需先解析为草稿才能发布');
+    await service.publish(doc.id);
+    assert.ok(await hitsDocument('预备党员预备期', doc.id), '发布后应可检索');
+
+    ocrService.recognize = async () => { throw new ocrService.OcrUnavailableError('模拟 OCR 失败'); };
+    const failed = await service.parseDocument(doc.id);
+    assert.notEqual(failed.status, 'draft', '重新解析失败不得回到草稿');
+    assert.ok(!(await hitsDocument('预备党员预备期', doc.id)), '重新解析失败后旧版本不得留在索引');
+    await service.remove(doc.id);
+  } finally {
+    ocrService.recognize = original;
+  }
+});
+
+test('并发索引重建期间的状态变化不会被旧快照覆盖', async () => {
+  const a = await createPublishedDoc('conc-a', '并发撤销A');
+  const b = await createPublishedDoc('conc-b', '并发保留B');
+  assert.ok(await hitsDocument(REPARSE_QUERY, a));
+  assert.ok(await hitsDocument(REPARSE_QUERY, b));
+
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  service.setBuildHookForTest(async () => {
+    calls += 1;
+    if (calls === 1) await gate;
+  });
+  try {
+    const first = service.reindex();
+    await new Promise((resolve) => setImmediate(resolve));
+    const revoking = service.revoke(a);
+    await new Promise((resolve) => setImmediate(resolve));
+    const second = service.reindex();
+    release();
+    await Promise.all([first, revoking, second]);
+  } finally {
+    service.setBuildHookForTest(null);
+  }
+
+  assert.ok(calls >= 2, '重建期间的状态变化必须触发新一轮构建');
+  assert.ok(!(await hitsDocument(REPARSE_QUERY, a)), '撤销的文档不得留在最终索引');
+  assert.ok(await hitsDocument(REPARSE_QUERY, b), '未变更的文档必须仍在最终索引');
+  await service.remove(b);
+});
+
+test('并发发布与删除后最终索引与 published 文档一致', async () => {
+  const ids = await Promise.all([
+    'batch-1', 'batch-2', 'batch-3', 'batch-4',
+  ].map((name) => createPublishedDoc(name, name)));
+
+  const extra = await Promise.all(['extra-1', 'extra-2'].map(async (name) => {
+    const pdf = Buffer.concat([
+      readPdf('text-only.pdf'),
+      Buffer.from(`\n% ${name}-${Date.now()}-${Math.random()}`),
+    ]);
+    const doc = await service.upload({
+      buffer: pdf,
+      originalName: `${name}.pdf`,
+      mime: 'application/pdf',
+      title: name,
+      uploadedBy: 1,
+    });
+    await service.parseDocument(doc.id);
+    return doc.id;
+  }));
+
+  await Promise.all([
+    service.publish(extra[0]),
+    service.remove(ids[2]),
+    service.publish(extra[1]),
+    service.reindex(),
+  ]);
+
+  const expected = [
+    [ids[0], true], [ids[1], true], [ids[2], false], [ids[3], true],
+    [extra[0], true], [extra[1], true],
+  ];
+  for (const [id, shouldHit] of expected) {
+    assert.equal(await hitsDocument(REPARSE_QUERY, id), shouldHit, `文档 ${id} 的索引状态与 store 不一致`);
+  }
+  for (const id of [...ids, ...extra]) {
+    try { await service.remove(id); } catch { /* 已删除 */ }
+  }
+});
+
 test.after(async () => {
   await store.resetForTest();
   await RagService.setPdfChunks([], 0);

@@ -191,6 +191,7 @@ async function upload({ buffer, originalName, mime, title, source, organizationI
 async function parseDocument(id) {
   const doc = store.get(id);
   if (!doc) throw httpError(404, '知识文档不存在');
+  const wasPublished = doc.status === 'published';
   await store.update(id, (d) => {
     d.status = 'parsing';
     d.error = null;
@@ -199,6 +200,8 @@ async function parseDocument(id) {
     d.progress = { processed: 0, total: d.pageCount };
     return d;
   });
+  // 已发布文档一旦开始重新解析，旧版本立即从在线索引撤下，避免解析期间继续命中过期内容。
+  if (wasPublished) await reindex();
 
   const buffer = fs.readFileSync(path.join(store.DOCUMENT_DIR, doc.storedName));
   const parser = new PDFParse({ data: buffer });
@@ -269,8 +272,8 @@ async function parseDocument(id) {
     d.progress = { processed: pages.length, total: doc.pageCount, done: true };
     return d;
   });
-  // 已发布文档重新解析后若不再合格，必须立即从在线索引中撤下。
-  if (doc.status === 'published' && status !== 'draft') await reindex();
+  // 重新解析结束即为新草稿；状态已在开始时撤下旧索引，这里兜底确保任何失败/部分失败都不残留旧版本。
+  if (wasPublished) await reindex();
   return updated;
 }
 
@@ -286,25 +289,48 @@ function assertPublishable(doc) {
   if (!doc.chunks.length) throw httpError(409, '没有可索引的文本片段，不能发布');
 }
 
-let reindexInFlight = null;
+// dirty-loop 串行队列：重建期间的新状态变化会标脏并触发下一轮，不能用旧 Promise 覆盖后续状态。
+let reindexLoop = null;
+let dirty = false;
 let generation = 0;
+let lastResult = null;
+let buildHook = null;
+
+/** 仅供测试注入延迟，验证重建期间的状态变化不会被旧快照覆盖。 */
+function setBuildHookForTest(hook) {
+  buildHook = hook;
+}
+
+async function buildIndexOnce() {
+  const published = store.list().filter((d) => d.status === 'published');
+  const chunks = published.flatMap((d) => d.chunks);
+  if (buildHook) await buildHook({ documentIds: published.map((d) => d.id) });
+  const nextGeneration = Math.max(generation, RagService.pdfGeneration) + 1;
+  await RagService.setPdfChunks(chunks, nextGeneration);
+  generation = nextGeneration;
+  return { generation, documentCount: published.length, chunkCount: chunks.length };
+}
 
 /** 受控重建 + 原子切换：新索引构建完成后一次性替换引用，检索请求不中断。 */
-async function reindex() {
-  if (reindexInFlight) return reindexInFlight;
-  reindexInFlight = (async () => {
-    const published = store.list().filter((d) => d.status === 'published');
-    const chunks = published.flatMap((d) => d.chunks);
-    const nextGeneration = generation + 1;
-    await RagService.setPdfChunks(chunks, nextGeneration);
-    generation = nextGeneration;
-    return { generation, documentCount: published.length, chunkCount: chunks.length };
-  })();
-  try {
-    return await reindexInFlight;
-  } finally {
-    reindexInFlight = null;
+function reindex() {
+  dirty = true;
+  if (!reindexLoop) {
+    reindexLoop = (async () => {
+      // 让出一次微任务，合并同一轮同步调用中的并发请求，避免无状态变化时重复重建。
+      await Promise.resolve();
+      while (dirty) {
+        dirty = false;
+        try {
+          lastResult = await buildIndexOnce();
+        } catch (err) {
+          logger.warn('[PDF Knowledge] 索引重建失败', { error: err?.message || String(err) });
+          // 失败不终止队列；后续状态变化仍会标脏并触发重试。
+        }
+      }
+      return lastResult;
+    })().finally(() => { reindexLoop = null; });
   }
+  return reindexLoop;
 }
 
 async function publish(id) {
@@ -372,6 +398,7 @@ module.exports = {
   revoke,
   remove,
   reindex,
+  setBuildHookForTest,
   testQuery,
   get: (id) => store.get(id),
   list: () => store.list(),
