@@ -97,6 +97,8 @@ services:
     volumes:
       # 上传文件持久化
       - uploads_data:/app/uploads
+      # PDF 知识库原始文件与元数据持久化（容器重建后仍可检索）
+      - pdf_knowledge_data:/app/pdf-knowledge
     depends_on:
       mysql:
         condition: service_healthy
@@ -129,3 +131,4 @@ services:
 volumes:
   mysql_data:
   uploads_data:
+  pdf_knowledge_data:

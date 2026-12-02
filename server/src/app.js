@@ -22,6 +22,8 @@ const adminQuestionRoutes = require('./routes/admin/questions');
 const adminPaperRoutes = require('./routes/admin/papers');
 const adminAssessmentRoutes = require('./routes/admin/assessments');
 const adminStatisticsRoutes = require('./routes/admin/statistics');
+const adminKnowledgeRoutes = require('./routes/admin/knowledge');
+const PdfIngestService = require('./services/pdfIngestService');
 const { requestContext } = require('./middleware/requestContext');
 
 const app = express();
@@ -61,6 +63,7 @@ app.use('/api/admin/questions', adminQuestionRoutes);
 app.use('/api/admin/papers', adminPaperRoutes);
 app.use('/api/admin/assessments', adminAssessmentRoutes);
 app.use('/api/admin/statistics', adminStatisticsRoutes);
+app.use('/api/admin/knowledge', adminKnowledgeRoutes);
 
 // 404
 app.use((req, res) => {
@@ -77,6 +80,11 @@ app.use((err, req, res, next) => {
   });
   res.status(500).json({ code: 500, message: '服务器内部错误', data: null, requestId: req.requestId });
 });
+
+// 启动时从持久化元数据受控重建 PDF 索引；构建期间旧索引仍可服务，失败不阻断服务启动。
+PdfIngestService.reindex()
+  .then((status) => logger.info('[PDF Knowledge] 索引已加载', status))
+  .catch((err) => logger.warn('[PDF Knowledge] 索引加载失败，将在下次发布时重试', err.message));
 
 app.listen(PORT, () => {
   logger.info(`服务已启动 port=${PORT} prefix=/api health=/health metrics=/metrics`);

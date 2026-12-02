@@ -2,6 +2,7 @@
 import { ref, watch } from 'vue'
 import {
   Bell,
+  Collection,
   DataAnalysis,
   Document,
   Files,
@@ -29,6 +30,7 @@ const menus = [
   { path: '/tasks', label: '学习任务', icon: Tickets },
   { path: '/questions', label: '题库与试卷', icon: Files },
   { path: '/ai-query', label: 'AI 数据查询', icon: MagicStick },
+  { path: '/knowledge', label: 'AI 知识库', icon: Collection },
 ]
 
 watch(

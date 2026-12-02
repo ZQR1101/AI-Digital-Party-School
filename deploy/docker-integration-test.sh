@@ -101,8 +101,9 @@ step "验证 4（准备标记）：写入数据库标记行与上传卷标记文
 USERS_BEFORE=$(db_sql "SELECT COUNT(*) FROM users")
 db_sql "INSERT INTO organizations (id, name, type) VALUES (${MARKER_ID}, 'IT-持久化标记', 'committee')" >/dev/null
 $COMPOSE exec -T server sh -c 'echo "it-persist-marker" > /app/uploads/it-marker.txt'
+$COMPOSE exec -T server sh -c 'echo "it-pdf-kb-marker" > /app/pdf-knowledge/it-marker.txt'
 docker volume ls -q | grep -q "^${PROJECT}_" || fail "未发现项目临时卷"
-ok "users=$USERS_BEFORE，标记行 id=$MARKER_ID 与 uploads/it-marker.txt 已写入"
+ok "users=$USERS_BEFORE，标记行 id=$MARKER_ID、uploads 与 PDF 知识库标记文件已写入"
 
 step "验证 5：容器重建（down 保留卷 → up 重建容器）后数据持久化"
 $COMPOSE down --remove-orphans >/dev/null 2>&1
@@ -115,7 +116,9 @@ MARKER_ROW=$(db_sql "SELECT name FROM organizations WHERE id = ${MARKER_ID}")
 [ "$MARKER_ROW" = "IT-持久化标记" ] || fail "数据库标记行未持久化（查到：$MARKER_ROW）"
 MARKER_FILE=$($COMPOSE exec -T server sh -c 'cat /app/uploads/it-marker.txt')
 [ "$MARKER_FILE" = "it-persist-marker" ] || fail "uploads 标记文件未持久化（查到：$MARKER_FILE）"
-ok "users 数量不变、数据库标记行与上传文件均在容器重建后存活"
+PDF_MARKER=$($COMPOSE exec -T server sh -c 'cat /app/pdf-knowledge/it-marker.txt')
+[ "$PDF_MARKER" = "it-pdf-kb-marker" ] || fail "PDF 知识库标记文件未持久化（查到：$PDF_MARKER）"
+ok "users 数量不变、数据库标记行、上传文件与 PDF 知识库文件均在容器重建后存活"
 
 step "验证 6：清理——down -v 移除全部临时卷，不遗留任何资源"
 cleanup

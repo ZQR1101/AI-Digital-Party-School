@@ -18,6 +18,7 @@ const router = createRouter({
         { path: 'tasks', component: () => import('@/views/TasksView.vue'), meta: { title: '学习任务' } },
         { path: 'questions', component: () => import('@/views/QuestionsView.vue'), meta: { title: '题库与试卷' } },
         { path: 'ai-query', component: () => import('@/views/AiQueryView.vue'), meta: { title: 'AI 数据查询' } },
+        { path: 'knowledge', component: () => import('@/views/KnowledgeView.vue'), meta: { title: 'AI 知识库' } },
       ],
     },
   ],

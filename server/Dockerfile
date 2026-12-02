@@ -12,8 +12,9 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY sql ./sql
 COPY init-db.js upgrade-ai.js upgrade-papers.js upgrade-assessments.js ./
 COPY src ./src
+COPY ocr ./ocr
 
-RUN mkdir -p /app/uploads /app/logs && chown -R node:node /app
+RUN mkdir -p /app/uploads /app/logs /app/pdf-knowledge && chown -R node:node /app
 USER node
 
 EXPOSE 3001

@@ -4,3 +4,6 @@ uploads/*
 !uploads/.gitkeep
 !uploads/demo-lecture.mp4
 *.log
+# PDF 知识库运行时数据（原始 PDF、元数据、临时图片）
+pdf-knowledge/
+ocr/__pycache__/

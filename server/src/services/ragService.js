@@ -28,6 +28,9 @@ class RagService {
   static chunks = [];
   static bm25 = new BM25Retriever();
   static vectorStore = new VectorStore();
+  // PDF 知识库独立索引：发布/撤销时整体替换引用（原子切换），基础 knowledge/ 索引始终不动。
+  static pdfIndex = null;
+  static pdfGeneration = 0;
 
   static async init(force = false) {
     if (this.isInitialized && !force) return;
@@ -36,6 +39,36 @@ class RagService {
     this.bm25.index(this.chunks);
     await this.vectorStore.index(this.chunks);
     this.isInitialized = true;
+  }
+
+  /**
+   * PDF 知识库索引原子切换：先完整构建新索引，再一次性替换旧引用。
+   * 构建期间在线查询仍走旧索引，不会因重建而中断或命中半套索引。
+   */
+  static async setPdfChunks(chunks, generation = this.pdfGeneration + 1) {
+    const bm25 = new BM25Retriever();
+    bm25.index(chunks);
+    const vectorStore = new VectorStore();
+    await vectorStore.index(chunks);
+    this.pdfIndex = { generation, chunks, bm25, vectorStore };
+    this.pdfGeneration = generation;
+    return this.getPdfIndexStatus();
+  }
+
+  static getPdfIndexStatus() {
+    return {
+      generation: this.pdfGeneration,
+      chunkCount: this.pdfIndex?.chunks.length || 0,
+      documentCount: new Set((this.pdfIndex?.chunks || []).map((c) => c.documentId).filter(Boolean)).size,
+    };
+  }
+
+  /** 权限过滤必须在候选融合之前完成，不能等答案生成后再过滤。 */
+  static canAccessChunk(chunk, actor) {
+    if (chunk?.sourceType !== 'pdf') return true;
+    const orgId = chunk.organizationId;
+    if (orgId == null) return true;
+    return actor?.organizationId != null && Number(orgId) === Number(actor.organizationId);
   }
 
   /**
@@ -55,18 +88,23 @@ class RagService {
   static async hybridSearch(query, options = {}) {
     await this.init();
 
-    if (!query || !this.chunks.length) return [];
+    if (!query || (!this.chunks.length && !this.pdfIndex?.chunks.length)) return [];
 
     const topK = options.topK || 4;
     const topN = options.topN || 20;
     const bm25Weight = options.bm25Weight ?? 1.0;
     const vectorWeight = options.vectorWeight ?? 1.0;
+    const canAccess = (hit) => this.canAccessChunk(hit?.chunk, options.actor);
 
-    // 1. 并行执行双路召回
-    const [bm25Hits, vectorHits] = await Promise.all([
+    // 1. 并行执行双路召回；PDF 发布索引与基础索引独立，候选阶段即完成组织范围过滤。
+    const [baseBm25, baseVector, pdfBm25, pdfVector] = await Promise.all([
       this.bm25.search(query, topN),
-      this.vectorStore.search(query, topN)
+      this.vectorStore.search(query, topN),
+      this.pdfIndex ? this.pdfIndex.bm25.search(query, topN) : [],
+      this.pdfIndex ? this.pdfIndex.vectorStore.search(query, topN) : [],
     ]);
+    const bm25Hits = [...baseBm25, ...pdfBm25].filter(canAccess);
+    const vectorHits = [...baseVector, ...pdfVector].filter(canAccess);
 
     // 2. RRF 倒数排名融合算法消除量纲差异
     const rrfCandidates = reciprocalRankFusion(bm25Hits, vectorHits, {
@@ -114,6 +152,37 @@ class RagService {
     return { answer: cleaned, invalidCitations: [...new Set(invalid)] };
   }
 
+  /** 检索上下文中的来源标签：PDF 来源必须带页码范围，便于模型与人工核对。 */
+  static citationLabel(chunk) {
+    if (chunk?.sourceType !== 'pdf') return `《${chunk?.source}》- ${chunk?.title}`;
+    const pages = chunk.pageStart === chunk.pageEnd
+      ? `第${chunk.pageStart}页`
+      : `第${chunk.pageStart}-${chunk.pageEnd}页`;
+    return `《${chunk.title}》（文档ID ${chunk.documentId}，${pages}${chunk.sectionTitle ? '，' + chunk.sectionTitle : ''}）`;
+  }
+
+  static sourceDescriptor(chunk, id, relevanceScore, rrfScore) {
+    const common = {
+      id,
+      title: chunk.title,
+      source: chunk.source,
+      excerpt: String(chunk.content || '').slice(0, 160).replace(/\n/g, ' ') + '...',
+      relevanceScore,
+      rrfScore: rrfScore == null ? undefined : Math.round(rrfScore * 10000) / 10000,
+    };
+    if (chunk.sourceType !== 'pdf') return common;
+    return {
+      ...common,
+      documentId: chunk.documentId || null,
+      originalName: chunk.originalName || null,
+      pageStart: chunk.pageStart ?? null,
+      pageEnd: chunk.pageEnd ?? null,
+      sectionTitle: chunk.sectionTitle || null,
+      organizationId: chunk.organizationId ?? null,
+      sourceType: 'pdf',
+    };
+  }
+
   /**
    * 保持旧接口完全向下兼容
    */
@@ -134,7 +203,7 @@ class RagService {
     const trace = options.trace || {};
     const topK = options.topK || 4;
 
-    const results = await this.hybridSearch(question, { topK });
+    const results = await this.hybridSearch(question, { topK, actor: options.actor });
 
     // 防模型幻觉门禁：保留原相关性阈值，同时要求检索分块中出现问题的核心主题短语。
     // 避免「党的二十大」「三严三实」等知识库未收录问题仅靠通用字词重叠被误判为有依据。
@@ -153,7 +222,7 @@ class RagService {
     }
 
     // 构建带序号的上下文资料
-    const context = results.map((r, i) => `[${i + 1}] 《${r.chunk.source}》- ${r.chunk.title}\n${r.chunk.content}`).join('\n\n');
+    const context = results.map((r, i) => `[${i + 1}] ${this.citationLabel(r.chunk)}\n${r.chunk.content}`).join('\n\n');
 
     let generatedAnswer = null;
     try {
@@ -176,14 +245,7 @@ class RagService {
       scene: 'knowledge_qa',
       question,
       answer,
-      sources: results.map((r, i) => ({
-        id: i + 1,
-        title: r.chunk.title,
-        source: r.chunk.source,
-        excerpt: r.chunk.content.slice(0, 160).replace(/\n/g, ' ') + '...',
-        relevanceScore: r.relevanceScore,
-        rrfScore: Math.round(r.rrfScore * 10000) / 10000
-      })),
+      sources: results.map((r, i) => this.sourceDescriptor(r.chunk, i + 1, r.relevanceScore, r.rrfScore)),
       isGrounded: true,
       relevantCount: results.length,
       generatedAt: new Date().toISOString()
@@ -218,7 +280,7 @@ class RagService {
       ? `${question} ${weakTopicNames.slice(0, 2).join(' ')}`
       : question;
 
-    const results = await this.hybridSearch(searchQuery, { topK: 4 });
+    const results = await this.hybridSearch(searchQuery, { topK: 4, actor });
 
     // 相关性拒答门禁：与知识问答一致，保留原阈值并增加主题证据校验。
     // 个性化问答实际用 searchQuery（问题 + 学习画像薄弱点）检索，证据校验必须使用同一查询，
@@ -242,7 +304,7 @@ class RagService {
       };
     }
 
-    const context = results.map((r, i) => `[${i + 1}] 《${r.chunk.source}》- ${r.chunk.title}\n${r.chunk.content}`).join('\n\n');
+    const context = results.map((r, i) => `[${i + 1}] ${this.citationLabel(r.chunk)}\n${r.chunk.content}`).join('\n\n');
 
     const profileFacts = {
       userName: profile.userName,
@@ -282,13 +344,7 @@ class RagService {
       question,
       answer,
       profileSummary,
-      sources: results.map((r, i) => ({
-        id: i + 1,
-        title: r.chunk.title,
-        source: r.chunk.source,
-        excerpt: r.chunk.content.slice(0, 160).replace(/\n/g, ' ') + '...',
-        relevanceScore: r.relevanceScore
-      })),
+      sources: results.map((r, i) => this.sourceDescriptor(r.chunk, i + 1, r.relevanceScore, r.rrfScore)),
       suggestions,
       isGrounded: true,
       relevantCount: results.length,
