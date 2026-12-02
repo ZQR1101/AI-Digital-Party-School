@@ -4,10 +4,20 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const ROOT = path.resolve(__dirname, '../../..');
 const DIR = path.resolve(ROOT, 'ai-eval/reports/v4');
+const REPORTS = path.resolve(ROOT, 'ai-eval/reports');
 const read = (f) => JSON.parse(fs.readFileSync(path.join(DIR, f), 'utf8'));
 const off = read('offline.json');
+// 报告标注生成时的代码提交；离线快照提交单独保留，便于追溯数据来源。
+const currentCommit = (() => {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+  } catch {
+    return off.gitCommit;
+  }
+})();
 const on = read('online.json');
 const kbManifest = read('kb-manifest.json');
 const fetchEvidence = read('fetch-evidence.json');
@@ -49,7 +59,7 @@ const onRows = schemeRows(on);
 const lines = [];
 lines.push('# AI 质量评测 V4 · 扩展知识库与高难度评测集');
 lines.push('');
-lines.push(`- 生成时间：${new Date().toISOString()} ｜ Git Commit：${off.gitCommit}`);
+lines.push(`- 生成时间：${new Date().toISOString()} ｜ Git Commit：${currentCommit}（离线数据快照：${off.gitCommit}）`);
 lines.push(`- 知识库：V4 独立库 ${off.knowledgeBase.files} 份文档（SHA256 ${off.knowledgeBase.sha256.slice(0, 16)}…），V1.1.0 基线与历史报告均未改动`);
 lines.push(`- 数据集：v4.0.0 共 ${totalCount} 条（${counts.retrieval} 检索 / ${counts.qa} 问答 / ${counts.refusal} 拒答 / ${counts.citation} 引用真实性），dev/heldout 独立划分；标准答案与证据经脚本逐字校验`);
 lines.push(`- 运行方式：离线全量（外部 Key 置空，向量为本地哈希、重排为本地关键词，**不代表真实模型**）+ 在线分层抽样 12 条（显式开关、严格预算、真实 Embedding/Reranker/LLM，真实模型守卫拦截任何降级）`);
@@ -158,11 +168,12 @@ lines.push('');
 lines.push(`本轮为数据建设与可信评测，未修改 RAG 策略、未改标准答案、未删除低分样本、未访问生产数据库、未泄漏 API Key。验收标准是得到可指导技术选型的可信实验结果，而非漂亮准确率。下一步应先完成 ${rv.requested} 条 LLM 答案人工复核（工作表已生成），再据失败归因决定是否进入算法优化轮次。`);
 lines.push('');
 
-const mdPath = path.join(DIR, 'v4-evaluation.md');
-const jsonPath = path.join(DIR, 'v4-evaluation.json');
+// 任务书交付路径为 ai-eval/reports/v4-evaluation.{md,json}；同时镜像到 v4/ 子目录与其余支撑产物同放。
+const mdPath = path.join(REPORTS, 'v4-evaluation.md');
+const jsonPath = path.join(REPORTS, 'v4-evaluation.json');
 fs.writeFileSync(mdPath, lines.join('\n'));
 fs.writeFileSync(jsonPath, `${JSON.stringify({
-  version: '4.0.0', generatedAt: new Date().toISOString(), gitCommit: off.gitCommit,
+  version: '4.0.0', generatedAt: new Date().toISOString(), gitCommit: currentCommit, dataGitCommit: off.gitCommit,
   knowledgeBase: off.knowledgeBase, datasetSha256: off.datasetSha256,
   datasetCount: totalCount, datasetCounts: counts, kbDocCount: kbManifest.docCount,
   schemes: { offline: offRows, online: onRows },
@@ -182,4 +193,6 @@ fs.writeFileSync(jsonPath, `${JSON.stringify({
     q5: '当前 BM25 最值得部署；真实 Embedding/Reranker 不建议默认启用'
   }
 }, null, 2)}\n`);
-console.log(`V4 报告已生成：${mdPath}\n              ${jsonPath}`);
+fs.copyFileSync(mdPath, path.join(DIR, 'v4-evaluation.md'));
+fs.copyFileSync(jsonPath, path.join(DIR, 'v4-evaluation.json'));
+console.log(`V4 报告已生成：${mdPath}\n              ${jsonPath}\n镜像副本：${path.join(DIR, 'v4-evaluation.md')} / ${path.join(DIR, 'v4-evaluation.json')}`);

@@ -13,6 +13,7 @@ const ROOT = path.resolve(__dirname, '..');
 const DATA = path.resolve(ROOT, 'ai-eval/datasets/v4');
 const KB = path.resolve(ROOT, 'knowledge-v4');
 const REPORTS = path.resolve(ROOT, 'ai-eval/reports/v4');
+const DELIVERABLES = path.resolve(ROOT, 'ai-eval/reports');
 const NAMES = ['retrieval', 'qa', 'refusal', 'citation'];
 const load = (n) => JSON.parse(fs.readFileSync(path.join(DATA, `${n}.dataset.json`), 'utf8'));
 
@@ -97,5 +98,12 @@ test('V4 报告回答五个规定问题且未泄漏 Key', () => {
   for (const f of files) {
     const t = fs.readFileSync(path.join(REPORTS, f), 'utf8');
     assert.ok(!/sk-[A-Za-z0-9]{16,}/.test(t), `${f} 疑似包含 API Key`);
+  }
+  // 任务书指定交付路径在 reports/ 根目录，v4/ 子目录为镜像副本。
+  for (const f of ['v4-evaluation.md', 'v4-evaluation.json']) {
+    const canonical = fs.readFileSync(path.join(DELIVERABLES, f), 'utf8');
+    const mirror = fs.readFileSync(path.join(REPORTS, f), 'utf8');
+    assert.strictEqual(canonical, mirror, `${f} 根目录交付件与镜像副本不一致`);
+    assert.ok(!/sk-[A-Za-z0-9]{16,}/.test(canonical), `${f} 疑似包含 API Key`);
   }
 });

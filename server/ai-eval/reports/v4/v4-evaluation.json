@@ -1,7 +1,8 @@
 {
   "version": "4.0.0",
-  "generatedAt": "2026-11-25T15:08:01.659Z",
-  "gitCommit": "8e6d3df6371e781f49c1814cba45c54f1834b66a",
+  "generatedAt": "2026-12-02T10:52:24.918Z",
+  "gitCommit": "846a94e72015b6e6eb35e84159051104efaa0ccc",
+  "dataGitCommit": "8e6d3df6371e781f49c1814cba45c54f1834b66a",
   "knowledgeBase": {
     "dir": "C:\\Users\\Zqr\\Desktop\\大赛\\ai_party_school\\server\\knowledge-v4",
     "files": 64,
