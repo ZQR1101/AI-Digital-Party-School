@@ -46,6 +46,7 @@ router.get('/', (req, res) => route(res, () => ({ list: PdfIngestService.list() 
 
 router.get('/status', (req, res) => route(res, async () => ({
   index: require('../../services/ragService').getPdfIndexStatus(),
+  sync: PdfIngestService.getIndexStatus(),
   ocr: require('../../services/ocrService').config,
 }), '获取索引状态失败'));
 

@@ -63,9 +63,26 @@ class RagService {
     };
   }
 
+  /**
+   * 当前权威的已发布 PDF 文档 ID 集合。索引构建失败时旧索引仍保留，
+   * 因此查询阶段必须以 store 的实时状态为准，不能信任索引里的历史发布状态。
+   */
+  static getAuthoritativePdfIds() {
+    try {
+      const store = require('./pdfKnowledgeStore');
+      return new Set(store.list().filter((d) => d.status === 'published').map((d) => d.id));
+    } catch (err) {
+      // 权威状态不可读时 fail-closed：宁可暂时不返回 PDF 内容，也不泄漏撤销/删除文档。
+      return new Set();
+    }
+  }
+
   /** 权限过滤必须在候选融合之前完成，不能等答案生成后再过滤。 */
-  static canAccessChunk(chunk, actor) {
+  static canAccessChunk(chunk, actor, publishedIds = null) {
     if (chunk?.sourceType !== 'pdf') return true;
+    // 撤销/删除/重新解析进入 draft 的文档，即使仍残留在旧索引中也不得命中。
+    const ids = publishedIds instanceof Set ? publishedIds : this.getAuthoritativePdfIds();
+    if (chunk.documentId && !ids.has(chunk.documentId)) return false;
     const orgId = chunk.organizationId;
     if (orgId == null) return true;
     return actor?.organizationId != null && Number(orgId) === Number(actor.organizationId);
@@ -94,7 +111,9 @@ class RagService {
     const topN = options.topN || 20;
     const bm25Weight = options.bm25Weight ?? 1.0;
     const vectorWeight = options.vectorWeight ?? 1.0;
-    const canAccess = (hit) => this.canAccessChunk(hit?.chunk, options.actor);
+    // 每次检索读取一次权威发布状态，保证候选融合前就剔除旧索引中的撤销/删除文档。
+    const publishedPdfIds = this.getAuthoritativePdfIds();
+    const canAccess = (hit) => this.canAccessChunk(hit?.chunk, options.actor, publishedPdfIds);
 
     // 1. 并行执行双路召回；PDF 发布索引与基础索引独立，候选阶段即完成组织范围过滤。
     const [baseBm25, baseVector, pdfBm25, pdfVector] = await Promise.all([

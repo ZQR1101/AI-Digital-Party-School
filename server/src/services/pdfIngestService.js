@@ -293,44 +293,106 @@ function assertPublishable(doc) {
 let reindexLoop = null;
 let dirty = false;
 let generation = 0;
-let lastResult = null;
+let waiters = [];
 let buildHook = null;
+let loopExitHook = null;
+const INDEX_STATE = {
+  status: 'ready', // ready | rebuilding | failed | pending
+  targetGeneration: 0,
+  activeGeneration: 0,
+  lastBuildError: null,
+  lastBuildAt: null,
+  lastSuccessfulBuildAt: null,
+};
 
-/** 仅供测试注入延迟，验证重建期间的状态变化不会被旧快照覆盖。 */
-function setBuildHookForTest(hook) {
-  buildHook = hook;
+/**
+ * 仅供测试注入：buildHook 可抛错模拟构建失败；loopExitHook 在队列退出边界注入新请求。
+ * 两者都不暴露到生产 API。
+ */
+function setBuildHookForTest(hook) { buildHook = hook; }
+function setLoopExitHookForTest(hook) { loopExitHook = hook; }
+
+function indexBuildError(err) {
+  return Object.assign(
+    new Error(`PDF 索引构建失败，已保留上一份完整可用索引：${err?.message || String(err)}`),
+    { statusCode: 503, code: 'PDF_INDEX_BUILD_FAILED', cause: err },
+  );
+}
+
+function getIndexStatus() {
+  const live = RagService.getPdfIndexStatus();
+  const target = Math.max(INDEX_STATE.targetGeneration, live.generation);
+  return {
+    status: INDEX_STATE.status,
+    activeGeneration: live.generation,
+    targetGeneration: target,
+    pending: dirty || waiters.length > 0 || target > live.generation,
+    lastBuildError: INDEX_STATE.lastBuildError,
+    lastBuildAt: INDEX_STATE.lastBuildAt,
+    lastSuccessfulBuildAt: INDEX_STATE.lastSuccessfulBuildAt,
+    chunkCount: live.chunkCount,
+    documentCount: live.documentCount,
+  };
+}
+
+/** 仅供测试断言队列未遗留 dirty=true 且无人处理的状态。 */
+function getQueueStateForTest() {
+  return { dirty, loopActive: Boolean(reindexLoop), waiters: waiters.length };
 }
 
 async function buildIndexOnce() {
   const published = store.list().filter((d) => d.status === 'published');
   const chunks = published.flatMap((d) => d.chunks);
+  INDEX_STATE.targetGeneration = Math.max(generation, RagService.pdfGeneration) + 1;
+  INDEX_STATE.lastBuildAt = new Date().toISOString();
   if (buildHook) await buildHook({ documentIds: published.map((d) => d.id) });
+  // generation 单调递增；构建全部完成后才原子切换，旧索引在失败时保持不变。
   const nextGeneration = Math.max(generation, RagService.pdfGeneration) + 1;
   await RagService.setPdfChunks(chunks, nextGeneration);
   generation = nextGeneration;
-  return { generation, documentCount: published.length, chunkCount: chunks.length };
+  INDEX_STATE.status = 'ready';
+  INDEX_STATE.activeGeneration = nextGeneration;
+  INDEX_STATE.lastBuildError = null;
+  INDEX_STATE.lastSuccessfulBuildAt = new Date().toISOString();
+  return { generation: nextGeneration, documentCount: published.length, chunkCount: chunks.length };
 }
 
 /** 受控重建 + 原子切换：新索引构建完成后一次性替换引用，检索请求不中断。 */
 function reindex() {
-  dirty = true;
-  if (!reindexLoop) {
-    reindexLoop = (async () => {
-      // 让出一次微任务，合并同一轮同步调用中的并发请求，避免无状态变化时重复重建。
-      await Promise.resolve();
-      while (dirty) {
-        dirty = false;
+  return new Promise((resolve, reject) => {
+    waiters.push({ resolve, reject });
+    dirty = true;
+    if (!reindexLoop) {
+      reindexLoop = (async () => {
+        // 让出一次微任务，合并同一轮同步调用中的并发请求，避免无状态变化时重复重建。
+        await Promise.resolve();
         try {
-          lastResult = await buildIndexOnce();
-        } catch (err) {
-          logger.warn('[PDF Knowledge] 索引重建失败', { error: err?.message || String(err) });
-          // 失败不终止队列；后续状态变化仍会标脏并触发重试。
+          while (dirty) {
+            dirty = false;
+            const batch = waiters.splice(0);
+            INDEX_STATE.status = 'rebuilding';
+            try {
+              const built = await buildIndexOnce();
+              for (const waiter of batch) waiter.resolve(built);
+            } catch (err) {
+              // 失败保留旧索引（setPdfChunks 未被调用），明确告知全部本轮调用方。
+              INDEX_STATE.status = 'failed';
+              INDEX_STATE.lastBuildError = err?.message || String(err);
+              logger.warn('[PDF Knowledge] 索引重建失败', { error: INDEX_STATE.lastBuildError });
+              for (const waiter of batch) waiter.reject(indexBuildError(err));
+              // 队列不终止：期间新到达的请求仍由 while(dirty) 触发重试。
+            }
+          }
+          if (loopExitHook) loopExitHook();
+          if (INDEX_STATE.status !== 'failed') INDEX_STATE.status = 'ready';
+        } finally {
+          reindexLoop = null;
+          // 关闭退出边界竞态：清理引用后若又有 dirty，立即启动新循环处理，不能遗留无人处理的标记。
+          if (dirty && !reindexLoop) reindex();
         }
-      }
-      return lastResult;
-    })().finally(() => { reindexLoop = null; });
-  }
-  return reindexLoop;
+      })();
+    }
+  });
 }
 
 async function publish(id) {
@@ -398,7 +460,10 @@ module.exports = {
   revoke,
   remove,
   reindex,
+  getIndexStatus,
   setBuildHookForTest,
+  setLoopExitHookForTest,
+  getQueueStateForTest,
   testQuery,
   get: (id) => store.get(id),
   list: () => store.list(),

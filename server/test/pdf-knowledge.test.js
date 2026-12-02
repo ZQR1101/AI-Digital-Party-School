@@ -427,7 +427,181 @@ test('并发发布与删除后最终索引与 published 文档一致', async () 
   }
 });
 
+test('A 队列退出边界提交新请求不丢失 dirty，generation 收敛且队列释放', async () => {
+  const id = await createPublishedDoc('race-boundary', '退出竞态验证');
+  const genBefore = RagService.getPdfIndexStatus().generation;
+  let boundaryRequest = null;
+  let hookFired = false;
+
+  service.setLoopExitHookForTest(() => {
+    if (hookFired) return;
+    hookFired = true;
+    service.setLoopExitHookForTest(null);
+    // 旧队列退出边界注入微任务提交新请求：恰好落在 Promise 完成与引用清理之间。
+    queueMicrotask(() => { boundaryRequest = service.reindex(); });
+  });
+  try {
+    const first = await service.reindex();
+    // 调用方 waiter 在 hook 注入微任务之前已 resolve，让出一个微任务观察边界请求。
+    await Promise.resolve();
+    assert.ok(hookFired, '退出边界 hook 应被触发');
+    assert.ok(first && first.generation >= genBefore);
+    assert.ok(boundaryRequest, '边界请求应已提交');
+    const second = await boundaryRequest;
+
+    assert.ok(second.generation > first.generation, '边界请求必须触发一次新的构建');
+    const status = service.getIndexStatus();
+    assert.equal(status.status, 'ready');
+    assert.equal(status.activeGeneration, status.targetGeneration, '最终 generation 与目标一致');
+    assert.equal(status.pending, false);
+    const queue = service.getQueueStateForTest();
+    assert.equal(queue.dirty, false, '不得遗留 dirty=true 且无人处理');
+    assert.equal(queue.loopActive, false, '队列引用应已释放');
+    assert.equal(queue.waiters, 0);
+  } finally {
+    service.setLoopExitHookForTest(null);
+  }
+  await service.remove(id);
+});
+
+test('B 索引构建失败：保留旧索引、明确反馈失败、恢复后 ready', async () => {
+  const id = await createPublishedDoc('build-fail', '构建失败验证');
+  assert.ok(await hitsDocument(REPARSE_QUERY, id), '失败前应可检索');
+  const before = RagService.getPdfIndexStatus();
+
+  let shouldFail = true;
+  service.setBuildHookForTest(async () => {
+    if (shouldFail) throw new Error('模拟索引构建故障');
+  });
+  try {
+    await assert.rejects(
+      () => service.reindex(),
+      (err) => err.code === 'PDF_INDEX_BUILD_FAILED'
+        && err.statusCode === 503
+        && /模拟索引构建故障/.test(err.message),
+    );
+    const failed = service.getIndexStatus();
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.lastBuildError, /模拟索引构建故障/);
+    assert.equal(failed.activeGeneration, before.generation, '旧索引 generation 不得被覆盖');
+    assert.ok(failed.chunkCount > 0, '上一份完整索引必须保留');
+    assert.equal(failed.pending, true, '存在待同步代次应标记 pending');
+    assert.equal(RagService.getPdfIndexStatus().generation, before.generation);
+
+    shouldFail = false;
+    service.setBuildHookForTest(null);
+    const recovered = await service.reindex();
+    assert.ok(recovered.generation > before.generation, 'generation 必须单调递增');
+    const ready = service.getIndexStatus();
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.pending, false);
+    assert.equal(ready.lastBuildError, null);
+    assert.ok(ready.lastSuccessfulBuildAt);
+  } finally {
+    service.setBuildHookForTest(null);
+  }
+  await service.remove(id);
+});
+
+test('C 撤销期间索引构建失败：旧索引保留但已撤销文档不可检索/引用', async () => {
+  const id = await createPublishedDoc('revoke-fail', '撤销失败验证');
+  assert.ok(await hitsDocument(REPARSE_QUERY, id), '撤销前应可检索');
+
+  let shouldFail = true;
+  service.setBuildHookForTest(async () => {
+    if (shouldFail) throw new Error('撤销后构建故障');
+  });
+  try {
+    await assert.rejects(
+      () => service.revoke(id),
+      (err) => err.code === 'PDF_INDEX_BUILD_FAILED',
+    );
+    assert.equal(service.get(id).status, 'revoked');
+    const failed = service.getIndexStatus();
+    assert.equal(failed.status, 'failed');
+    assert.ok(failed.chunkCount > 0, '旧索引仍需服务其他文档');
+    assert.ok(!(await hitsDocument(REPARSE_QUERY, id)), '撤销文档不得经旧索引被检索');
+
+    const asked = await RagService.ask('组织生活会每年至少召开一次', {
+      actor: { userId: 9, organizationId: 1, role: 'member' },
+    });
+    assert.ok(!asked.sources.some((s) => s.documentId === id), '问答来源不得引用已撤销文档');
+
+    shouldFail = false;
+    service.setBuildHookForTest(null);
+    await service.reindex();
+    assert.equal(service.getIndexStatus().status, 'ready');
+    assert.ok(!(await hitsDocument(REPARSE_QUERY, id)), '重建后撤销文档仍不得命中');
+  } finally {
+    service.setBuildHookForTest(null);
+  }
+  await service.remove(id);
+});
+
+test('D 并发发布/撤销/删除交错：收敛最新状态、generation 单调、失败后队列继续', async () => {
+  const published = await Promise.all([
+    createPublishedDoc('mix-1', '交错1'),
+    createPublishedDoc('mix-2', '交错2'),
+    createPublishedDoc('mix-3', '交错3'),
+  ]);
+  const drafts = await Promise.all(['mix-4', 'mix-5'].map(async (name) => {
+    const pdf = Buffer.concat([
+      readPdf('text-only.pdf'),
+      Buffer.from(`\n% ${name}-${Date.now()}-${Math.random()}`),
+    ]);
+    const doc = await service.upload({
+      buffer: pdf, originalName: `${name}.pdf`, mime: 'application/pdf', title: name, uploadedBy: 1,
+    });
+    await service.parseDocument(doc.id);
+    return doc.id;
+  }));
+
+  const genBefore = service.getIndexStatus().activeGeneration;
+  let failOnce = true;
+  service.setBuildHookForTest(async () => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('一次瞬时构建故障');
+    }
+  });
+  let settled;
+  try {
+    settled = await Promise.allSettled([
+      service.revoke(published[0]),
+      service.publish(drafts[0]),
+      service.remove(published[1]),
+      service.reindex(),
+      service.publish(drafts[1]),
+    ]);
+  } finally {
+    service.setBuildHookForTest(null);
+  }
+  assert.ok(settled.some((r) => r.status === 'rejected'), '瞬时故障必须被至少一个调用方感知');
+
+  const finalBuild = await service.reindex();
+  assert.ok(finalBuild.generation > genBefore, 'generation 不得回退');
+  const status = service.getIndexStatus();
+  assert.equal(status.status, 'ready');
+  assert.equal(status.pending, false);
+  assert.equal(status.activeGeneration, status.targetGeneration);
+  const queue = service.getQueueStateForTest();
+  assert.deepEqual(queue, { dirty: false, loopActive: false, waiters: 0 }, '失败后队列应正确释放');
+
+  const expected = [
+    [published[0], false], [published[1], false], [published[2], true],
+    [drafts[0], true], [drafts[1], true],
+  ];
+  for (const [id, shouldHit] of expected) {
+    assert.equal(await hitsDocument(REPARSE_QUERY, id), shouldHit, `文档 ${id} 未收敛到最新状态`);
+  }
+  for (const id of [...published, ...drafts]) {
+    try { await service.remove(id); } catch { /* 已删除 */ }
+  }
+});
+
 test.after(async () => {
+  service.setBuildHookForTest(null);
+  service.setLoopExitHookForTest(null);
   await store.resetForTest();
   await RagService.setPdfChunks([], 0);
 });
