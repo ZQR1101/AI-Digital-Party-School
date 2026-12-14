@@ -46,6 +46,7 @@
     "nodemon": "^3.1.14"
   },
   "overrides": {
-    "uuid": "^11.1.1"
+    "uuid": "^11.1.1",
+    "unzipper": "0.12.5"
   }
 }

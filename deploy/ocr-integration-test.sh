@@ -24,7 +24,18 @@ SCAN_PNG="server/test/fixtures/pdf/scanned-page.png"
 MIXED_PNG="server/test/fixtures/pdf/mixed-scan-page.png"
 
 step() { printf '\n===== [OCR-IT] %s =====\n' "$1"; }
-fail() { printf '\n[OCR-IT] ✗ 失败：%s\n' "$1" >&2; docker logs --tail=80 "$CONTAINER" 2>/dev/null || true; exit 1; }
+fail() {
+  printf '\n[OCR-IT] ✗ 失败：%s\n' "$1" >&2
+  # health 探针每秒刷屏会淹没初始化日志；过滤后单独打印真实初始化/下载信息，便于定位根因。
+  printf '\n[OCR-IT] ---- 容器初始化日志（已过滤 health 探针）----\n' >&2
+  docker logs "$CONTAINER" 2>&1 \
+    | grep -vE 'GET /health|ConnectionResetError|socketserver|http/server|socket\.py|Traceback|File "/usr/local|self\.|raise |return |^--*$|RequestHandlerClass|process_request_thread|finish_request|raw_requestline|readinto' \
+    | tail -80 >&2 || true
+  printf '\n[OCR-IT] ---- readiness 响应体 ----\n' >&2
+  docker exec "$CONTAINER" curl -sS http://127.0.0.1:8000/health/ready 2>/dev/null >&2 || true
+  printf '\n' >&2
+  exit 1
+}
 ok()   { printf '[OCR-IT] ✓ %s\n' "$1"; }
 
 cleanup() {
@@ -55,10 +66,18 @@ ok "容器运行且无宿主端口"
 
 step "等待模型就绪（readiness，最多 20 分钟，容纳首次模型下载）"
 deadline=$((SECONDS + 1200))
+last_report=0
 until docker exec "$CONTAINER" curl -fsS http://127.0.0.1:8000/health/ready >/tmp/ocr-ready.json 2>/dev/null; do
   if [ "$SECONDS" -ge "$deadline" ]; then
-    docker logs --tail=100 "$CONTAINER" || true
-    fail "OCR 模型未在 20 分钟内就绪（可能模型下载失败）"
+    fail "OCR 模型未在 20 分钟内就绪（首次下载/初始化失败，见上方初始化日志）"
+  fi
+  # 每分钟输出一次初始化进度（过滤探针刷屏），让 CI 日志能反映真实下载状态
+  if [ $((SECONDS - last_report)) -ge 60 ]; then
+    last_report=$SECONDS
+    printf '[OCR-IT] 等待模型就绪中（已等待 %ss）...\n' "$((SECONDS - (deadline - 1200)))"
+    docker logs "$CONTAINER" 2>&1 \
+      | grep -vE 'GET /health|ConnectionResetError|socketserver|http/server|socket\.py|Traceback|File "/usr/local|self\.|raise |return |^--*$|RequestHandlerClass|process_request_thread|finish_request|raw_requestline|readinto' \
+      | tail -5 >&2 || true
   fi
   sleep 5
 done

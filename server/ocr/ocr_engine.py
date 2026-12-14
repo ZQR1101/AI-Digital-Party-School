@@ -11,15 +11,46 @@ import os
 # 必须在 import paddleocr 之前设置：3.x 基于 PaddleX，模型缓存目录由此变量决定。
 os.environ.setdefault('FLAGS_use_mkldnn', '0')
 os.environ.setdefault('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK', 'True')
+# 默认使用百度 BOS 源：HuggingFace 在部分网络（含 CI）下载不完整，只拿到 det 而缺 rec，
+# 会导致首次 predict 时读到空的 rec 配置报 JSON 解析错误。BOS 提供完整的 det+rec tar 包。
+# 仍可通过环境变量覆盖（如 PADDLE_PDX_MODEL_SOURCE=huggingface）。
+os.environ.setdefault('PADDLE_PDX_MODEL_SOURCE', 'bos')
 CACHE_HOME = os.environ.get('PADDLE_PDX_CACHE_HOME', '/models')
 os.environ.setdefault('PADDLE_PDX_CACHE_HOME', CACHE_HOME)
 
 _ENGINE = None
 _ENGINE_LANG = None
 
+# PaddleOCR 3.x (PaddleX) OCR pipeline 实际使用的 det + rec 模型。
+# 3.x 构造实例时只懒加载 det，rec 在首次 predict 才拉取；因此必须显式预下载并校验两者。
+_REQUIRED_MODELS = ('PP-OCRv6_medium_det', 'PP-OCRv6_medium_rec')
+
 
 class OcrNotReadyError(RuntimeError):
     pass
+
+
+def ensure_models_downloaded():
+    """显式预下载并校验 det+rec 模型完整，返回 {模型名: 目录}。
+
+    直接调用 PaddleX 的 official_models 下载接口，而不依赖 predict 的隐式懒加载：
+    后者在缓存不完整时只下载 det，首次识别才失败（且此时服务已误报 ready）。
+    任一模型缺失或文件不完整即抛异常，由健康检查标记未就绪，绝不伪造识别能力。
+    """
+    try:
+        from paddlex.inference.utils.official_models import official_models
+    except Exception as exc:  # PaddleOCR 2.x 无 PaddleX，无需预下载
+        return {'paddleocr2': 'builtin'}
+    result = {}
+    for name in _REQUIRED_MODELS:
+        path = official_models.get_model_path(name)
+        if not path or not os.path.isdir(str(path)):
+            raise RuntimeError('MODEL_DOWNLOAD_INCOMPLETE: %s' % name)
+        marker = os.path.join(str(path), 'inference.json')
+        if os.path.exists(marker) and os.path.getsize(marker) == 0:
+            raise RuntimeError('MODEL_FILE_EMPTY: %s' % name)
+        result[name] = str(path)
+    return result
 
 
 def init_engine(lang='ch'):
@@ -32,6 +63,8 @@ def init_engine(lang='ch'):
     绝不让"伪 ready"的服务接收识别请求。
     """
     global _ENGINE, _ENGINE_LANG
+    # 先把 det+rec 两个模型显式下载完整并校验，再构造引擎与预热，避免"只下 det 的伪 ready"。
+    models = ensure_models_downloaded()
     from paddleocr import PaddleOCR
     kwargs = dict(
         use_doc_orientation_classify=False,
@@ -81,6 +114,7 @@ def init_engine(lang='ch'):
         'paddleocrVersion': str(paddleocr_version),
         'paddlepaddleVersion': str(paddle_version),
         'modelCache': CACHE_HOME,
+        'models': {k: os.path.basename(v) for k, v in models.items()},
     }
 
 
