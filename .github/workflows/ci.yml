@@ -104,6 +104,23 @@ jobs:
       - name: 运行 Docker 集成测试（独立项目名+临时卷，结束自动清理）
         run: bash deploy/docker-integration-test.sh
 
+  ocr-integration:
+    name: OCR 集成测试（真实 PaddleOCR 镜像识别扫描 PDF）
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      IT_DB_PASSWORD: it-only-root-pwd-2026
+      IT_SEED_PASSWORD: it-seed-pwd-2026-strong
+      IT_JWT_SECRET: it-only-jwt-secret-not-for-production
+      IT_OCR_TOKEN: it-only-ocr-token-not-for-production
+      IT_RUN_ID: ocrci-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建真实 OCR 镜像（Debian slim + PaddleOCR CPU）
+        run: docker build -t party-ocr-ci:latest ./server/ocr
+      - name: 运行 OCR 集成测试（真实模型识别扫描/混合 PDF、故障、重启持久化）
+        run: bash deploy/ocr-integration-test.sh
+
   e2e-smoke:
     name: E2E 冒烟测试（真实浏览器核心链路）
     runs-on: ubuntu-latest

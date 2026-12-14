@@ -80,23 +80,31 @@ def main():
     doc.save(HERE / 'text-only.pdf')
     doc.close()
 
-    doc = fitz.open()
-    add_scanned_page(doc, [
+    # 扫描页图像单独落盘为 PNG：像素与插入 PDF 的图像完全一致，
+    # 供独立 OCR 服务的 Docker 集成测试直接上传真实扫描图（非 Mock）。
+    scanned_lines = [
         '发展党员工作细则：预备党员预备期为一年。',
         '预备党员的义务和权利与正式党员相同。',
-    ])
+    ]
+    scan_image(scanned_lines).save(HERE / 'scanned-page.png')
+
+    doc = fitz.open()
+    add_scanned_page(doc, scanned_lines)
     doc.save(HERE / 'scanned-only.pdf')
     doc.close()
+
+    mixed_scan_lines = [
+        '支部委员会由党员大会选举产生。',
+        '委员会任期一般为三年至五年。',
+    ]
+    scan_image(mixed_scan_lines).save(HERE / 'mixed-scan-page.png')
 
     doc = fitz.open()
     add_text_page(doc, [
         '党课应当聚焦党的理论和路线方针政策。',
         '党支部应当每月开展一次主题党日。',
     ], '混合文档文字页')
-    add_scanned_page(doc, [
-        '支部委员会由党员大会选举产生。',
-        '委员会任期一般为三年至五年。',
-    ])
+    add_scanned_page(doc, mixed_scan_lines)
     doc.subset_fonts()
     doc.save(HERE / 'mixed.pdf')
     doc.close()

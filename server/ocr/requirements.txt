@@ -1,0 +1,6 @@
+# 独立 PaddleOCR HTTP 服务依赖（CPU / Debian slim / Python 3.11）
+# 版本经过本机真实识别验证：paddleocr 3.7.0 + paddlepaddle 3.3.1
+# 实测可正确识别中文扫描页（"预备党员预备期为一年"，置信度 1.0），det+rec 模型均加载。
+# 固定版本避免 paddleocr/paddlepaddle 跨大版本 API 漂移导致识别失败。
+paddlepaddle==3.3.1
+paddleocr==3.7.0

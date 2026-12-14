@@ -8,11 +8,13 @@
 |---|---|---|
 | mysql | MySQL 8.0，数据持久化在命名卷 `mysql_data` | 默认不暴露（可注释开启 3306） |
 | db-init | 一次性幂等迁移（建库表/补列/补索引/种子账号），完成后退出 | - |
+| ocr | 独立 PaddleOCR CPU 服务（扫描版/混合版 PDF 真实识别），模型缓存持久化在 `ocr_models` | **不暴露**（仅容器网络内部） |
 | server | Node.js 后端（API + 静态上传文件） | 默认不暴露（可注释开启 3001） |
 | admin | 管理后台（Nginx 托管构建产物并反向代理 API） | **8080** |
 | member | 学员端（Nginx 托管构建产物并反向代理 API） | **8081** |
 
 请求链路：浏览器 → Nginx(admin/member) → `/api`、`/uploads` 反代到 server:3001 → MySQL。
+扫描 PDF 识别链路：server → 内部 HTTP `http://ocr:8000/v1/recognize`（携带 `X-OCR-Token`）→ PaddleOCR CPU 推理 → 返回结构化结果。Node 容器无需安装 Python/PaddleOCR；OCR 服务故障时扫描页明确标记失败且无法发布，纯文字 PDF 不受影响。
 
 ## 二、一键部署
 
@@ -38,6 +40,17 @@ ADMIN_PORT=8080
 MEMBER_PORT=8081
 # 可选：日志级别 debug|info|warn|error
 LOG_LEVEL=info
+
+# ===== PDF OCR 服务（生产必填，扫描版/混合版 PDF 识别依赖）=====
+# 内部服务 Token（不会暴露到公网）：openssl rand -hex 32
+OCR_INTERNAL_TOKEN=请替换为长随机串
+OCR_LANG=ch                       # 中文识别
+OCR_MIN_CONFIDENCE=0.5            # 低于该置信度的识别行不计入可信内容
+OCR_THREADS=2                     # 单容器推理线程数（CPU）
+OCR_CPU_LIMIT=2.0                 # 容器 CPU 上限（核）
+OCR_MEM_LIMIT=3G                  # 容器内存上限
+OCR_EXEC_TIMEOUT_MS=60000         # 单页推理超时（ms）
+OCR_TIMEOUT_MS=120000             # server 侧等待 OCR 的超时（ms， >= 上者）
 
 # 可选：AI 模型与 RAG（不配置时后端自动降级为确定性模板/本地关键词算法）
 # compose 会把以下变量原样传入后端容器
@@ -74,12 +87,25 @@ QDRANT_URL=
 docker compose up -d --build
 ```
 
-启动顺序由 healthcheck/depends_on 保证：mysql（healthy）→ db-init（迁移成功退出）→ server（healthy）→ admin/member。
+启动顺序由 healthcheck/depends_on 保证：mysql（healthy）→ db-init（迁移成功退出）→ ocr（容器创建，模型异步下载）→ server（healthy）→ admin/member。server 只依赖 OCR 容器“已创建”而非“healthy”，因此 OCR 故障或模型下载期间，纯文字 PDF 仍可正常上传解析。
+
+#### OCR 服务首次部署说明（重要）
+
+- **模型下载**：PaddleOCR 3.x 首次启动会自动下载检测/方向/识别模型（合计约数百 MB）到命名卷 `ocr_models`（容器内 `/models`）。 readiness 探针 `start_period=900s`（15 分钟）专门容纳首次下载，下载较慢**不会**被反复重启；期间扫描页上传会明确失败，纯文字 PDF 不受影响。
+- **持久化**：模型缓存保存在命名卷 `ocr_models`；`docker compose down`（不带 `-v`）后重启无需重新下载。仅 `down -v` 会清空模型缓存。
+- **磁盘**：建议为卷预留 ≥ 2 GB 可用空间（模型 + 临时图片）。
+- **CPU / 内存**：OCR 容器默认限制 2 核 / 3 GB（可用 `OCR_CPU_LIMIT` / `OCR_MEM_LIMIT` / `OCR_THREADS` 调整）。识别为 CPU 推理，无需 GPU。并发与队列由 `OCR_MAX_CONCURRENT` / `OCR_MAX_QUEUE` 控制。
+- **安全**：OCR 服务**不映射任何宿主端口**，仅在内部网络通过内部 Token（`X-OCR-Token`）供 server 调用；Token 未配置时所有识别请求会被拒绝，且绝不使用 Mock/猜测结果降级。
+- **验证就绪**：
+  ```bash
+  docker compose exec server node -e "fetch('http://ocr:8000/health/ready').then(r=>console.log(r.status))"
+  # 200 表示模型就绪；503 表示仍在下载/未就绪
+  ```
 
 首次启动后验证：
 
 ```bash
-docker compose ps                 # 5 个服务，db-init 状态为 exited (0)
+docker compose ps                 # 6 个服务，db-init 状态为 exited (0)
 docker compose logs db-init       # 确认"迁移完成"日志
 curl http://localhost:8080/api/health          # 存活探针
 curl http://localhost:8080/api/health/ready    # 就绪探针（含 DB 检查）

@@ -57,6 +57,42 @@ services:
         sleep 5;
       done; echo '[db-init] 迁移多次失败，放弃'; exit 1"
 
+  # 独立 PaddleOCR CPU 服务：扫描版/混合版 PDF 真实识别；不映射宿主端口，仅容器网络内部可达。
+  # Node 容器无需安装 Python / PaddleOCR。模型缓存走命名卷 ocr_models 持久化，避免重启重复下载。
+  ocr:
+    build: ./server/ocr
+    container_name: party-ocr
+    restart: unless-stopped
+    environment:
+      OCR_INTERNAL_TOKEN: ${OCR_INTERNAL_TOKEN:?请在项目根 .env 中设置 OCR_INTERNAL_TOKEN（openssl rand -hex 32）}
+      OCR_LANG: ${OCR_LANG:-ch}
+      OCR_MIN_CONFIDENCE: ${OCR_MIN_CONFIDENCE:-0.5}
+      OCR_MAX_BODY_BYTES: ${OCR_MAX_BODY_BYTES:-12582912}
+      OCR_MAX_CONCURRENT: ${OCR_MAX_CONCURRENT:-2}
+      OCR_MAX_QUEUE: ${OCR_MAX_QUEUE:-4}
+      OCR_EXEC_TIMEOUT_MS: ${OCR_EXEC_TIMEOUT_MS:-60000}
+      OMP_NUM_THREADS: ${OCR_THREADS:-2}
+      MKL_NUM_THREADS: ${OCR_THREADS:-2}
+      OPENBLAS_NUM_THREADS: ${OCR_THREADS:-2}
+    volumes:
+      # PaddleOCR 3.x 模型缓存（~/.paddlex）；命名卷持久化，重启不再重复下载
+      - ocr_models:/models
+    # 不声明 ports：仅在默认内部网络暴露给 server，宿主机无法直接访问
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health/ready"]
+      interval: 20s
+      timeout: 8s
+      retries: 30
+      # 首次启动需下载检测/识别模型（约数百 MB），start_period 放宽到 15 分钟，避免反复重启
+      start_period: 900s
+    deploy:
+      resources:
+        limits:
+          cpus: '${OCR_CPU_LIMIT:-2.0}'
+          memory: ${OCR_MEM_LIMIT:-3G}
+        reservations:
+          memory: 512M
+
   server:
     build: ./server
     container_name: party-server
@@ -93,6 +129,13 @@ services:
       # 向量数据库（可选）
       QDRANT_URL: ${QDRANT_URL:-}
       QDRANT_ENABLED: ${QDRANT_ENABLED:-false}
+      # ===== PDF OCR：生产使用独立 PaddleOCR 服务（扫描页识别）=====
+      OCR_MODE: service
+      OCR_SERVICE_URL: http://ocr:8000
+      OCR_INTERNAL_TOKEN: ${OCR_INTERNAL_TOKEN:?请在项目根 .env 中设置 OCR_INTERNAL_TOKEN（openssl rand -hex 32）}
+      OCR_TIMEOUT_MS: ${OCR_TIMEOUT_MS:-120000}
+      OCR_MAX_CONCURRENT: ${OCR_MAX_CONCURRENT:-2}
+      OCR_MIN_CONFIDENCE: ${OCR_MIN_CONFIDENCE:-0.5}
       TZ: Asia/Shanghai
     volumes:
       # 上传文件持久化
@@ -104,6 +147,9 @@ services:
         condition: service_healthy
       db-init:
         condition: service_completed_successfully
+      # 仅等待 OCR 容器创建；不以 healthy 为硬依赖，确保 OCR 故障时纯文本 PDF 仍可用
+      ocr:
+        condition: service_started
     # 如需宿主机直连后端调试，取消注释：
     # ports:
     #   - "3001:3001"
@@ -132,3 +178,4 @@ volumes:
   mysql_data:
   uploads_data:
   pdf_knowledge_data:
+  ocr_models:

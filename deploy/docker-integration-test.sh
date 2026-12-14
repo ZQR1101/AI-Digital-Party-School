@@ -22,6 +22,7 @@ export ADMIN_PORT MEMBER_PORT IT_RUN_ID
 export DB_PASSWORD="${IT_DB_PASSWORD:-it-only-root-pwd-2026}"
 export SEED_PASSWORD="${IT_SEED_PASSWORD:-it-seed-pwd-2026-strong}"
 export JWT_SECRET="${IT_JWT_SECRET:-it-only-jwt-secret-not-for-production}"
+export OCR_INTERNAL_TOKEN="${IT_OCR_TOKEN:-it-only-ocr-token-not-for-production}"
 
 COMPOSE="docker compose -p $PROJECT -f docker-compose.yml -f deploy/docker-compose.it.yml"
 MARKER_ID=987654
@@ -120,7 +121,20 @@ PDF_MARKER=$($COMPOSE exec -T server sh -c 'cat /app/pdf-knowledge/it-marker.txt
 [ "$PDF_MARKER" = "it-pdf-kb-marker" ] || fail "PDF 知识库标记文件未持久化（查到：$PDF_MARKER）"
 ok "users 数量不变、数据库标记行、上传文件与 PDF 知识库文件均在容器重建后存活"
 
-step "验证 6：清理——down -v 移除全部临时卷，不遗留任何资源"
+step "验证 6：OCR 服务结构——容器运行、无宿主端口、Token 校验、内部网络可达"
+OCR_STATE=$($COMPOSE ps -q ocr | xargs -r docker inspect --format '{{.State.Running}}' 2>/dev/null || echo false)
+[ "$OCR_STATE" = "true" ] || fail "OCR 服务容器未运行"
+# 不映射任何宿主端口：inspect HostConfig.Ports 必须为空
+OCR_PORTS=$(docker inspect --format '{{json .HostConfig.PortBindings}}' "$($COMPOSE ps -q ocr)" 2>/dev/null || echo '{}')
+echo "$OCR_PORTS" | grep -qE '"[0-9]+/tcp"' && fail "OCR 服务不应映射宿主端口：$OCR_PORTS" || true
+# 从 server 容器内部访问：无 Token 必须 401，liveness 必须 200（不依赖模型就绪）
+OCR_401=$($COMPOSE exec -T server node -e "fetch('http://ocr:8000/v1/recognize',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:Buffer.from([0x89,0x50,0x4e,0x47]) }).then(r=>console.log(r.status)).catch(()=>console.log(0))")
+[ "$OCR_401" = "401" ] || fail "无 Token 访问 OCR /v1/recognize 返回 $OCR_401（应为 401）"
+OCR_LIVE=$($COMPOSE exec -T server node -e "fetch('http://ocr:8000/health/live').then(r=>console.log(r.status)).catch(()=>console.log(0))")
+[ "$OCR_LIVE" = "200" ] || fail "OCR liveness 从内部网络不可达：$OCR_LIVE"
+ok "OCR 容器运行、无宿主端口、Token 强制校验、内部健康检查可达"
+
+step "验证 7：清理——down -v 移除全部临时卷，不遗留任何资源"
 cleanup
 sleep 2
 LEFT_VOLUMES=$(docker volume ls -q | grep "^${PROJECT}_" || true)
@@ -129,4 +143,4 @@ LEFT_CONTAINERS=$(docker ps -aq --filter "name=party-it-$IT_RUN_ID" || true)
 [ -z "$LEFT_CONTAINERS" ] || fail "遗留容器：$LEFT_CONTAINERS"
 ok "临时卷与容器已全部清理，未触碰其他部署数据"
 
-printf '\n==============================\n[IT] 全部 6 项验证通过 ✔\n==============================\n'
+printf '\n==============================\n[IT] 全部 7 项验证通过 ✔\n==============================\n'

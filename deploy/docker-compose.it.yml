@@ -15,6 +15,9 @@ services:
       - "${IT_DB_PORT:-23306}:3306"
   db-init:
     container_name: party-it-${IT_RUN_ID:-local}-db-init
+  ocr:
+    container_name: party-it-${IT_RUN_ID:-local}-ocr
+    # 测试专用：不映射宿主端口（与主部署一致），仅容器网络内部可达
   server:
     container_name: party-it-${IT_RUN_ID:-local}-server
   admin:

@@ -24,6 +24,7 @@
     "eval:v4:review": "node ai-eval/tools/v4/run-v4.js --mode=review --max-requests=220 --max-cost=1.5",
     "eval:v4:report": "node ai-eval/tools/v4/build-report.js",
     "test:pdf": "node --test test/pdf-knowledge.test.js",
+    "test:ocr-adapter": "node --test test/ocr-service-adapter.test.js",
     "pdf:fixtures": "python test/fixtures/pdf/generate-fixtures.py"
   },
   "dependencies": {

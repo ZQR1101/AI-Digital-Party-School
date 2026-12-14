@@ -7,3 +7,7 @@ uploads/*
 # PDF 知识库运行时数据（原始 PDF、元数据、临时图片）
 pdf-knowledge/
 ocr/__pycache__/
+# 本地 OCR 真实验证临时产物（模型缓存 / 验证脚本），不入库
+.ocr-model-cache/
+.ocr-verify/
+ocr-service*.log

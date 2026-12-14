@@ -23,3 +23,6 @@ e2e/playwright-report/
 
 # AI 评测历史归档（每次运行生成；只提交 latest.json / latest.md 基线）
 server/ai-eval/reports/run-*
+
+# 本地 OCR 真实验证用 Python 虚拟环境（含 paddle 依赖，体积大，禁止入库）
+.venv-ocr/
